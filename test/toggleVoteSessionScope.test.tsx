@@ -839,7 +839,7 @@ test('useToggleVote rejects a stale client callback before it can vote on the re
       renderer.update(
         <VoteProbe
           client={clientB}
-          userToken="tok_b"
+          userToken="tok_a"
           applyChange={applyChange}
           latest={latest}
           renderSnapshots={renderSnapshots}
@@ -965,9 +965,9 @@ test('useToggleVote accepts a current callback invoked from a descendant layout 
     await flush();
     assert.deepEqual(clientBVotes, []);
 
-    // The descendant's layout effect runs before the hook owner's layout
-    // effect, so the new callback is invoked while the committed identity
-    // still names clientA. It must still vote on clientB.
+    // useInsertionEffect publishes client B before any descendant layout
+    // effect, so the fresh callback matches the committed identity and votes
+    // on client B.
     act(() => {
       renderer.update(<Owner client={clientB} shouldVote={true} />);
     });
@@ -1039,6 +1039,146 @@ test('useToggleVote keeps the current callback usable after a stale callback is 
     assert.equal(latest.current!.isVoting('fr_479_after'), false);
     assert.equal(latest.current!.voteError, null);
   } finally {
+    renderer.unmount();
+  }
+});
+
+test('useToggleVote rejects a retained callback from a descendant layout effect when only the client changes (#479)', async () => {
+  const clientAVotes: string[] = [];
+  const clientBVotes: string[] = [];
+  const clientA = {
+    castVote: (id: string, token: string) => {
+      clientAVotes.push(`cast:${id}:${token}`);
+      return Promise.resolve({ voted: true, voteCount: 6 });
+    },
+    removeVote: (id: string, token: string) => {
+      clientAVotes.push(`remove:${id}:${token}`);
+      return Promise.resolve({ voted: false, voteCount: 5 });
+    },
+  } as unknown as FeedbackClient;
+  const clientB = {
+    castVote: (id: string, token: string) => {
+      clientBVotes.push(`cast:${id}:${token}`);
+      return Promise.resolve({ voted: true, voteCount: 7 });
+    },
+    removeVote: (id: string, token: string) => {
+      clientBVotes.push(`remove:${id}:${token}`);
+      return Promise.resolve({ voted: false, voteCount: 6 });
+    },
+  } as unknown as FeedbackClient;
+
+  const item = makeItem('fr_479_layout_stale', 'Dark mode', { hasVoted: true, voteCount: 5 });
+  const retained: { current: ((row: FeatureRequestItem) => void) | null } = { current: null };
+  const latest: { current: UseToggleVoteResult | null } = { current: null };
+
+  function Descendant({ shouldVote }: { shouldVote: boolean }) {
+    React.useLayoutEffect(() => {
+      if (shouldVote) retained.current?.(item);
+    }, [shouldVote]);
+    return null;
+  }
+
+  function Owner({ client, shouldVote }: { client: FeedbackClient; shouldVote: boolean }) {
+    const vote = useToggleVote(client, 'tok_same', () => {});
+    if (retained.current === null) {
+      retained.current = vote.toggleVote;
+    }
+    latest.current = vote;
+    return <Descendant shouldVote={shouldVote} />;
+  }
+
+  const renderer = TestRenderer.create(<Owner client={clientA} shouldVote={false} />);
+
+  try {
+    await flush();
+    assert.equal(retained.current, latest.current!.toggleVote);
+
+    // Descendant layout runs after the owner's useInsertionEffect, so the
+    // retained A callback already observes client B as the committed identity.
+    act(() => {
+      renderer.update(<Owner client={clientB} shouldVote={true} />);
+    });
+    await flush();
+
+    assert.deepEqual(clientAVotes, [], 'a retained layout tap must not reach the replaced client');
+    assert.deepEqual(
+      clientBVotes,
+      [],
+      'a retained layout tap must not be forwarded to the new client'
+    );
+    assert.equal(latest.current!.isVoting('fr_479_layout_stale'), false);
+    assert.notEqual(latest.current!.toggleVote, retained.current);
+
+    act(() => {
+      latest.current!.toggleVote(item);
+    });
+    await flush();
+
+    assert.deepEqual(clientAVotes, []);
+    assert.deepEqual(
+      clientBVotes,
+      ['remove:fr_479_layout_stale:tok_same'],
+      'the fresh callback still removes the vote on the new client'
+    );
+    assert.equal(latest.current!.isVoting('fr_479_layout_stale'), false);
+  } finally {
+    renderer.unmount();
+  }
+});
+
+test('useToggleVote rejects a retained callback from a descendant layout cleanup when only the client changes (#479)', async () => {
+  const clientAVotes: string[] = [];
+  const clientBVotes: string[] = [];
+  const clientA = {
+    castVote: (id: string, token: string) => {
+      clientAVotes.push(`${id}:${token}`);
+      return Promise.resolve({ voted: true, voteCount: 6 });
+    },
+  } as unknown as FeedbackClient;
+  const clientB = {
+    castVote: (id: string, token: string) => {
+      clientBVotes.push(`${id}:${token}`);
+      return Promise.resolve({ voted: true, voteCount: 7 });
+    },
+  } as unknown as FeedbackClient;
+
+  const item = makeItem('fr_479_layout_cleanup');
+  let invokeCleanup = true;
+
+  function Descendant({ toggle }: { toggle: (row: FeatureRequestItem) => void }) {
+    React.useLayoutEffect(() => {
+      const captured = toggle;
+      return () => {
+        if (invokeCleanup) captured(item);
+      };
+    }, [toggle]);
+    return null;
+  }
+
+  function Owner({ client }: { client: FeedbackClient }) {
+    const vote = useToggleVote(client, 'tok_same', () => {});
+    return <Descendant toggle={vote.toggleVote} />;
+  }
+
+  const renderer = TestRenderer.create(<Owner client={clientA} />);
+
+  try {
+    await flush();
+    assert.deepEqual(clientAVotes, []);
+
+    act(() => {
+      renderer.update(<Owner client={clientB} />);
+    });
+    await flush();
+
+    assert.deepEqual(
+      clientAVotes,
+      [],
+      'a layout cleanup must not dispatch the retained callback on the replaced client'
+    );
+    assert.deepEqual(clientBVotes, []);
+  } finally {
+    invokeCleanup = false;
     renderer.unmount();
   }
 });

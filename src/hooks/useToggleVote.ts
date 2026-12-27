@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useInsertionEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FeedbackClient } from '../client/FeedbackClient';
 import type { FeatureRequestItem, VoteResult, VoteWarning } from '../types';
 
@@ -302,28 +302,17 @@ export function useToggleVote(
   // Most recently committed (client, normalizedUserToken) pair, read by stable
   // callbacks and async continuations so committed session switches invalidate
   // stale in-flight settlements immediately without leaking uncommitted
-  // suspended renders (#459).
+  // suspended renders (#459). Published from useInsertionEffect, which runs
+  // before every useLayoutEffect, so a descendant layout effect already sees
+  // the identity that is committing (#479).
   const latestSessionPropsRef = useRef({ client, userToken: normalizedUserToken });
-
-  // Monotonic epochs let a callback prove it belongs to the newest identity
-  // without publishing session identity during render. Descendant layout
-  // effects run before this hook's layout effect on an identity swap, so a
-  // fresh callback stays usable there even though `latestSessionPropsRef`
-  // still holds the outgoing client (#479).
-  const renderEpochRef = useRef(0);
-  const committedEpochRef = useRef(0);
-  const lastRenderedIdentityRef = useRef<{ client: FeedbackClient; userToken: string } | null>(
-    null
-  );
-  if (
-    !lastRenderedIdentityRef.current ||
-    lastRenderedIdentityRef.current.client !== client ||
-    lastRenderedIdentityRef.current.userToken !== normalizedUserToken
-  ) {
-    lastRenderedIdentityRef.current = { client, userToken: normalizedUserToken };
-    renderEpochRef.current += 1;
-  }
-  const callbackEpoch = renderEpochRef.current;
+  // Identity of the latest render, including one that has not committed.
+  // Tap rejection reads it so a retained callback cannot dispatch during a
+  // descendant layout cleanup, which runs before this hook's useInsertionEffect.
+  // It is not the committed session: settlements and session swaps keep reading
+  // `latestSessionPropsRef`, which a suspended render must not move (#459).
+  const renderedSessionPropsRef = useRef({ client, userToken: normalizedUserToken });
+  renderedSessionPropsRef.current = { client, userToken: normalizedUserToken };
 
   const sessionRef = useRef<VoteSession | null>(null);
   if (sessionRef.current === null) {
@@ -362,6 +351,14 @@ export function useToggleVote(
   // Publish callback refs and the active session identity synchronously on
   // commit rather than during render: a concurrent/suspended render for a new
   // token must not clobber the still-committed session's in-flight settlement.
+  // useInsertionEffect runs in the mutation phase, before any useLayoutEffect
+  // (including descendants). A retained callback invoked from a descendant
+  // layout effect therefore already sees the committing identity and cannot
+  // dispatch on the replaced backend (#479).
+  useInsertionEffect(() => {
+    latestSessionPropsRef.current = { client, userToken: normalizedUserToken };
+  }, [client, normalizedUserToken]);
+
   useLayoutEffect(() => {
     applyChangeRef.current = applyChange;
     onVoteErrorRef.current = onVoteError;
@@ -369,9 +366,6 @@ export function useToggleVote(
   }, [applyChange, onVoteError, onVoteWarning]);
 
   useLayoutEffect(() => {
-    latestSessionPropsRef.current = { client, userToken: normalizedUserToken };
-    committedEpochRef.current = renderEpochRef.current;
-
     const current = sessionRef.current!;
     if (current.client !== client || current.userToken !== normalizedUserToken) {
       const next = resolveActiveSession();
@@ -452,20 +446,19 @@ export function useToggleVote(
     (item: FeatureRequestItem) => {
       if (!item || item.isOwnRequest || !normalizedUserToken) return;
 
-      // A callback retained from an identity that has already committed has a
-      // lower epoch and must not activate a session or dispatch a vote (#479).
-      // A callback from the incoming render keeps the higher epoch, so it stays
-      // usable in descendant layout effects that run before this hook's own
-      // layout effect publishes the new identity.
-      if (callbackEpoch < committedEpochRef.current) return;
+      // A callback retained from a previous client or token must not activate
+      // a session or dispatch a vote (#479). Reject when this closure is not
+      // the latest rendered identity (covers a descendant layout cleanup, which
+      // runs before useInsertionEffect) or not the committed identity (covers
+      // every call after the swap commits). A fresh callback is dropped until
+      // useInsertionEffect publishes it, instead of voting on the replaced client.
+      const rendered = renderedSessionPropsRef.current;
+      if (rendered.client !== client || rendered.userToken !== normalizedUserToken) return;
+      const committed = latestSessionPropsRef.current;
+      if (committed.client !== client || committed.userToken !== normalizedUserToken) return;
 
       const tapSession = resolveActiveSession();
-      if (
-        tapSession.client !== client ||
-        tapSession.userToken !== normalizedUserToken ||
-        tapSession.pendingIds.has(item.id)
-      )
-        return;
+      if (tapSession.pendingIds.has(item.id)) return;
 
       tapSession.pendingIds.add(item.id);
       const nextPendingIds = Array.from(tapSession.pendingIds);
@@ -635,7 +628,7 @@ export function useToggleVote(
           warnInDev('[CupThread] useToggleVote: unexpected error in vote handler:', unexpectedErr);
         });
     },
-    [client, normalizedUserToken, resolveActiveSession, shipNotifyEmail, callbackEpoch]
+    [client, normalizedUserToken, resolveActiveSession, shipNotifyEmail]
   );
 
   const isVoting = useCallback(
