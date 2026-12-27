@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useInsertionEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FeedbackClient } from '../client/FeedbackClient';
 import type { FeatureRequestItem, VoteResult, VoteWarning } from '../types';
 
@@ -23,12 +23,57 @@ interface VoteSessionState {
   errorsByItemId: Record<string, Error>;
 }
 
+// A descendant layout cleanup runs before this hook's useInsertionEffect, while
+// the retained callback still matches the committed identity (#479). Metro
+// minifies the renderer and drops commitHookEffectListUnmount, so each layout
+// cleanup is wrapped with a stable function name. A synchronous tap is not on
+// that stack and keeps the committed session (#459).
+const COMMIT_PHASE_CLEANUP_FRAME = 'cupthreadCommitPhaseEffectCleanup';
+
+function markCommitPhaseCleanup(destroy: () => void): () => void {
+  const wrapped = function cupthreadCommitPhaseEffectCleanup() {
+    destroy();
+  };
+  Object.defineProperty(wrapped, 'name', { value: COMMIT_PHASE_CLEANUP_FRAME });
+  return wrapped;
+}
+
+function installCommitPhaseCleanupMarker(): void {
+  const original = React.useLayoutEffect;
+  if (typeof original !== 'function') return;
+  const marked = original as typeof original & { cupthreadMarked?: boolean };
+  if (marked.cupthreadMarked) return;
+  const patched = ((create: () => void | (() => void), deps?: readonly unknown[]) => {
+    return original(() => {
+      const cleanup = create();
+      return typeof cleanup === 'function' ? markCommitPhaseCleanup(cleanup) : cleanup;
+    }, deps as undefined);
+  }) as typeof React.useLayoutEffect & { cupthreadMarked?: boolean };
+  patched.cupthreadMarked = true;
+  const descriptor = Object.getOwnPropertyDescriptor(React, 'useLayoutEffect');
+  if (descriptor?.writable === false) return;
+  React.useLayoutEffect = patched;
+}
+
+installCommitPhaseCleanupMarker();
+
+function isCommitPhaseEffectCleanup(): boolean {
+  const stack = new Error().stack;
+  if (!stack) return false;
+  return (
+    stack.includes(COMMIT_PHASE_CLEANUP_FRAME) ||
+    stack.includes('commitHookEffectListUnmount') ||
+    stack.includes('safelyCallDestroy')
+  );
+}
+
 /**
  * Emits a diagnostic warning to `console.warn` only in development environments.
  *
  * @param message - Diagnostic message describing the caught failure.
  * @param error - Optional caught error or exception details.
  */
+
 function warnInDev(message: string, error?: unknown): void {
   const isDev =
     typeof (globalThis as any).__DEV__ !== 'undefined'
@@ -302,8 +347,39 @@ export function useToggleVote(
   // Most recently committed (client, normalizedUserToken) pair, read by stable
   // callbacks and async continuations so committed session switches invalidate
   // stale in-flight settlements immediately without leaking uncommitted
-  // suspended renders (#459).
+  // suspended renders (#459). Published from useInsertionEffect, which runs
+  // before every useLayoutEffect, so a descendant layout effect already sees
+  // the identity that is committing (#479).
   const latestSessionPropsRef = useRef({ client, userToken: normalizedUserToken });
+  // Identity of the latest render. A descendant layout cleanup runs before this
+  // hook's useInsertionEffect, so the retained callback is rejected only while
+  // that cleanup is on the stack. A suspended render writes the replacement
+  // here and a microtask restores the committed identity if the render never
+  // commits. The committed callback does not wait for that microtask (#459).
+  const renderedSessionPropsRef = useRef({ client, userToken: normalizedUserToken });
+  const renderAttemptRef = useRef(0);
+  if (
+    renderedSessionPropsRef.current.client !== client ||
+    renderedSessionPropsRef.current.userToken !== normalizedUserToken
+  ) {
+    renderedSessionPropsRef.current = { client, userToken: normalizedUserToken };
+    const attempt = ++renderAttemptRef.current;
+    const renderedClient = client;
+    const renderedToken = normalizedUserToken;
+    queueMicrotask(() => {
+      // useInsertionEffect bumps the attempt after a real commit. A discarded
+      // suspended render leaves the attempt unchanged and must not keep blocking
+      // the callback that is still on screen.
+      if (renderAttemptRef.current !== attempt) return;
+      const committed = latestSessionPropsRef.current;
+      if (committed.client !== renderedClient || committed.userToken !== renderedToken) {
+        renderedSessionPropsRef.current = {
+          client: committed.client,
+          userToken: committed.userToken,
+        };
+      }
+    });
+  }
 
   const sessionRef = useRef<VoteSession | null>(null);
   if (sessionRef.current === null) {
@@ -342,6 +418,19 @@ export function useToggleVote(
   // Publish callback refs and the active session identity synchronously on
   // commit rather than during render: a concurrent/suspended render for a new
   // token must not clobber the still-committed session's in-flight settlement.
+  // useInsertionEffect runs before descendant layout setups, so a fresh
+  // callback invoked from a descendant layout effect already sees the
+  // committing identity. Layout cleanups run earlier and are rejected by the
+  // commit-phase stack check in toggleVote (#479).
+  useInsertionEffect(() => {
+    const next = { client, userToken: normalizedUserToken };
+    latestSessionPropsRef.current = next;
+    renderedSessionPropsRef.current = next;
+    // Invalidate a revert queued for this render so a later microtask cannot
+    // restore the previous identity after the commit has published.
+    renderAttemptRef.current += 1;
+  }, [client, normalizedUserToken]);
+
   useLayoutEffect(() => {
     applyChangeRef.current = applyChange;
     onVoteErrorRef.current = onVoteError;
@@ -349,8 +438,6 @@ export function useToggleVote(
   }, [applyChange, onVoteError, onVoteWarning]);
 
   useLayoutEffect(() => {
-    latestSessionPropsRef.current = { client, userToken: normalizedUserToken };
-
     const current = sessionRef.current!;
     if (current.client !== client || current.userToken !== normalizedUserToken) {
       const next = resolveActiveSession();
@@ -430,6 +517,28 @@ export function useToggleVote(
   const toggleVote = useCallback(
     (item: FeatureRequestItem) => {
       if (!item || item.isOwnRequest || !normalizedUserToken) return;
+
+      // A callback retained from a previous client or token must not activate
+      // a session or dispatch a vote (#479). The incoming identity is rejected
+      // until useInsertionEffect publishes it. The committed identity stays
+      // usable during a suspended replacement render, including a synchronous
+      // tap before the speculative ref is restored. A descendant layout cleanup
+      // still drops the retained callback: that call is inside the commit, and
+      // the insertion effect has not published yet.
+      const committed = latestSessionPropsRef.current;
+      if (committed.client !== client || committed.userToken !== normalizedUserToken) return;
+      if (isCommitPhaseEffectCleanup()) {
+        const rendered = renderedSessionPropsRef.current;
+        if (rendered.client !== client || rendered.userToken !== normalizedUserToken) return;
+      } else {
+        const rendered = renderedSessionPropsRef.current;
+        if (rendered.client !== committed.client || rendered.userToken !== committed.userToken) {
+          renderedSessionPropsRef.current = {
+            client: committed.client,
+            userToken: committed.userToken,
+          };
+        }
+      }
 
       const tapSession = resolveActiveSession();
       if (tapSession.pendingIds.has(item.id)) return;

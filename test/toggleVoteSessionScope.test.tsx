@@ -511,7 +511,8 @@ test('useToggleVote drops pre-roundtrip vote after tok_a -> tok_b -> tok_a and p
 });
 
 test('useToggleVote keeps committed session active when a replacement userToken render suspends before commit (#459)', async () => {
-  const deferredVoteA = createDeferred<VoteResult>();
+  const deferredByItem = new Map<string, ReturnType<typeof createDeferred<VoteResult>>>();
+  const castCalls: string[] = [];
   const suspendGate = createDeferred<void>();
   let suspendResolved = false;
   void suspendGate.promise.then(() => {
@@ -519,12 +520,21 @@ test('useToggleVote keeps committed session active when a replacement userToken 
   });
 
   const client = {
-    castVote: () => deferredVoteA.promise,
+    castVote: (id: string, token: string) => {
+      castCalls.push(`${id}:${token}`);
+      const deferred = createDeferred<VoteResult>();
+      deferredByItem.set(id, deferred);
+      return deferred.promise;
+    },
   } as unknown as FeedbackClient;
 
-  let currentItem = makeItem('fr_1', 'Dark mode', { voteCount: 5, hasVoted: false });
-  const applyChange: VoteChangeApplier = (_id, transform) => {
-    currentItem = transform(currentItem);
+  const items = new Map<string, FeatureRequestItem>([
+    ['fr_1', makeItem('fr_1', 'Dark mode', { voteCount: 5, hasVoted: false })],
+    ['fr_2', makeItem('fr_2', 'Offline mode', { voteCount: 3, hasVoted: false })],
+  ]);
+  const applyChange: VoteChangeApplier = (id, transform) => {
+    const current = items.get(id);
+    if (current) items.set(id, transform(current));
   };
 
   const latestCommitted: {
@@ -564,11 +574,11 @@ test('useToggleVote keeps committed session active when a replacement userToken 
 
     // Start an in-flight vote under committed tok_a.
     act(() => {
-      latestCommitted.current!.vote.toggleVote(currentItem);
+      latestCommitted.current!.vote.toggleVote(items.get('fr_1')!);
     });
     assert.equal(latestCommitted.current!.vote.isVoting('fr_1'), true);
-    assert.equal(currentItem.hasVoted, true);
-    assert.equal(currentItem.voteCount, 6);
+    assert.equal(items.get('fr_1')!.hasVoted, true);
+    assert.equal(items.get('fr_1')!.voteCount, 6);
     renderedTokens.length = 0;
 
     // Begin a concurrent transition to tok_b that suspends after CommittedProbe
@@ -594,17 +604,33 @@ test('useToggleVote keeps committed session active when a replacement userToken 
       'tok_a remains the committed session while tok_b is suspended'
     );
 
-    // Settle tok_a's request before tok_b commits: tok_a must reconcile and
+    // Tap in this same turn, before the suspended render's microtask restores
+    // the speculative identity. fr_1 is already pending, so this uses a second
+    // item. The committed tok_a callback must still vote.
+    act(() => {
+      latestCommitted.current!.vote.toggleVote(items.get('fr_2')!);
+    });
+    assert.deepEqual(castCalls, ['fr_1:tok_a', 'fr_2:tok_a']);
+    assert.equal(latestCommitted.current!.vote.isVoting('fr_1'), true);
+    assert.equal(latestCommitted.current!.vote.isVoting('fr_2'), true);
+    assert.equal(items.get('fr_2')!.hasVoted, true);
+    assert.equal(items.get('fr_2')!.voteCount, 4);
+
+    // Settle tok_a's requests before tok_b commits: tok_a must reconcile and
     // clear isVoting rather than stranding pendingIds.
     await act(async () => {
-      deferredVoteA.resolve({ voted: true, voteCount: 12 });
+      deferredByItem.get('fr_1')!.resolve({ voted: true, voteCount: 12 });
+      deferredByItem.get('fr_2')!.resolve({ voted: true, voteCount: 9 });
     });
     await flush();
 
     assert.equal(latestCommitted.current?.token, 'tok_a');
     assert.equal(latestCommitted.current!.vote.isVoting('fr_1'), false);
-    assert.equal(currentItem.hasVoted, true);
-    assert.equal(currentItem.voteCount, 12);
+    assert.equal(latestCommitted.current!.vote.isVoting('fr_2'), false);
+    assert.equal(items.get('fr_1')!.hasVoted, true);
+    assert.equal(items.get('fr_1')!.voteCount, 12);
+    assert.equal(items.get('fr_2')!.hasVoted, true);
+    assert.equal(items.get('fr_2')!.voteCount, 9);
 
     // Unsuspend tok_b and verify it commits with a clean session.
     await act(async () => {
@@ -614,6 +640,7 @@ test('useToggleVote keeps committed session active when a replacement userToken 
 
     assert.equal(latestCommitted.current?.token, 'tok_b');
     assert.equal(latestCommitted.current!.vote.isVoting('fr_1'), false);
+    assert.equal(latestCommitted.current!.vote.isVoting('fr_2'), false);
     assert.equal(latestCommitted.current!.vote.voteError, null);
   } finally {
     act(() => {
@@ -784,6 +811,406 @@ test('useToggleVote paired with useFeatureRequests retires pending entry across 
     assert.equal(latest.current!.requests.items[0].hasVoted, true);
     assert.equal(latest.current!.requests.items[0].voteCount, 6);
   } finally {
+    renderer.unmount();
+  }
+});
+
+test('useToggleVote rejects a stale client callback before it can vote on the replaced backend (#479)', async () => {
+  const clientAVotes: string[] = [];
+  const clientBVotes: string[] = [];
+  const clientA = {
+    castVote: (id: string, token: string) => {
+      clientAVotes.push(`cast:${id}:${token}`);
+      return Promise.resolve({ voted: false, voteCount: 4 });
+    },
+    removeVote: (id: string, token: string) => {
+      clientAVotes.push(`remove:${id}:${token}`);
+      return Promise.resolve({ voted: false, voteCount: 4 });
+    },
+  } as unknown as FeedbackClient;
+  const clientB = {
+    castVote: (id: string, token: string) => {
+      clientBVotes.push(`cast:${id}:${token}`);
+      return Promise.resolve({ voted: true, voteCount: 9 });
+    },
+    removeVote: (id: string, token: string) => {
+      clientBVotes.push(`remove:${id}:${token}`);
+      return Promise.resolve({ voted: false, voteCount: 8 });
+    },
+  } as unknown as FeedbackClient;
+
+  const appliedChanges: Array<VoteChangeMeta | undefined> = [];
+  const applyChange: VoteChangeApplier = (_itemId, _transform, meta) => {
+    appliedChanges.push(meta);
+  };
+  const latest: { current: UseToggleVoteResult | null } = { current: null };
+  const renderSnapshots: ProbeProps['renderSnapshots'] = [];
+  // A voted row makes a stale tap take the removeVote path on the old client.
+  const item = makeItem('fr_479_client', 'Dark mode', { hasVoted: true, voteCount: 5 });
+
+  const renderer = TestRenderer.create(
+    <VoteProbe
+      client={clientA}
+      userToken="tok_a"
+      applyChange={applyChange}
+      latest={latest}
+      renderSnapshots={renderSnapshots}
+    />
+  );
+
+  try {
+    // Retain the callback that belongs to (clientA, tok_a).
+    const staleToggleVote = latest.current!.toggleVote;
+
+    act(() => {
+      renderer.update(
+        <VoteProbe
+          client={clientB}
+          userToken="tok_a"
+          applyChange={applyChange}
+          latest={latest}
+          renderSnapshots={renderSnapshots}
+        />
+      );
+    });
+    assert.notEqual(
+      latest.current!.toggleVote,
+      staleToggleVote,
+      'a committed client swap must publish a new toggleVote callback'
+    );
+    assert.equal(latest.current!.isVoting('fr_479_client'), false);
+    renderSnapshots.length = 0;
+
+    act(() => {
+      staleToggleVote(item);
+    });
+    await flush();
+
+    assert.deepEqual(clientAVotes, [], 'a stale tap must not reach the replaced backend');
+    assert.deepEqual(
+      clientBVotes,
+      [],
+      'a stale tap must not dispatch through the new client either'
+    );
+    assert.deepEqual(appliedChanges, [], 'a stale tap must not apply an optimistic update');
+    assert.equal(latest.current!.isVoting('fr_479_client'), false);
+    assert.equal(latest.current!.voteError, null);
+    assert.equal(latest.current!.getVoteError('fr_479_client'), null);
+    assert.equal(
+      renderSnapshots.length,
+      0,
+      'a stale tap must not update state on the committed session'
+    );
+  } finally {
+    renderer.unmount();
+  }
+});
+
+test('useToggleVote rejects a stale callback after a token-only swap (#479)', async () => {
+  const voteTokens: string[] = [];
+  const client = {
+    castVote: (_id: string, token: string) => {
+      voteTokens.push(token);
+      return Promise.resolve({ voted: true, voteCount: 6 });
+    },
+  } as unknown as FeedbackClient;
+
+  const appliedChanges: Array<VoteChangeMeta | undefined> = [];
+  const applyChange: VoteChangeApplier = (_itemId, _transform, meta) => {
+    appliedChanges.push(meta);
+  };
+  const latest: { current: UseToggleVoteResult | null } = { current: null };
+
+  const renderer = TestRenderer.create(
+    <VoteProbe client={client} userToken="tok_a" applyChange={applyChange} latest={latest} />
+  );
+
+  try {
+    const staleToggleVote = latest.current!.toggleVote;
+
+    act(() => {
+      renderer.update(
+        <VoteProbe client={client} userToken="tok_b" applyChange={applyChange} latest={latest} />
+      );
+    });
+    assert.notEqual(latest.current!.toggleVote, staleToggleVote);
+
+    act(() => {
+      staleToggleVote(makeItem('fr_479_token'));
+    });
+    await flush();
+
+    assert.deepEqual(voteTokens, [], 'a stale token callback must not cast a vote as tok_a');
+    assert.deepEqual(appliedChanges, []);
+    assert.equal(latest.current!.isVoting('fr_479_token'), false);
+  } finally {
+    renderer.unmount();
+  }
+});
+
+test('useToggleVote accepts a current callback invoked from a descendant layout effect during a client swap (#479)', async () => {
+  const clientBVotes: string[] = [];
+  const clientA = {
+    castVote: (id: string, token: string) => {
+      throw new Error(`the replaced client must not receive a vote: ${id}:${token}`);
+    },
+  } as unknown as FeedbackClient;
+  const clientB = {
+    castVote: (id: string, token: string) => {
+      clientBVotes.push(`${id}:${token}`);
+      return Promise.resolve({ voted: true, voteCount: 6 });
+    },
+  } as unknown as FeedbackClient;
+
+  const latest: { current: UseToggleVoteResult | null } = { current: null };
+  const item = makeItem('fr_479_layout');
+
+  function DescendantVoteTrigger({
+    toggle,
+    shouldVote,
+  }: {
+    toggle: () => void;
+    shouldVote: boolean;
+  }) {
+    const toggleRef = React.useRef(toggle);
+    toggleRef.current = toggle;
+    React.useLayoutEffect(() => {
+      if (shouldVote) toggleRef.current();
+    }, [shouldVote]);
+    return null;
+  }
+
+  function Owner({ client, shouldVote }: { client: FeedbackClient; shouldVote: boolean }) {
+    const vote = useToggleVote(client, 'tok_layout', () => {});
+    latest.current = vote;
+    return <DescendantVoteTrigger toggle={() => vote.toggleVote(item)} shouldVote={shouldVote} />;
+  }
+
+  const renderer = TestRenderer.create(<Owner client={clientA} shouldVote={false} />);
+
+  try {
+    await flush();
+    assert.deepEqual(clientBVotes, []);
+
+    // useInsertionEffect publishes client B before any descendant layout
+    // effect, so the fresh callback matches the committed identity and votes
+    // on client B.
+    act(() => {
+      renderer.update(<Owner client={clientB} shouldVote={true} />);
+    });
+    await flush();
+
+    assert.deepEqual(clientBVotes, ['fr_479_layout:tok_layout']);
+    assert.equal(latest.current!.isVoting('fr_479_layout'), false);
+  } finally {
+    renderer.unmount();
+  }
+});
+
+test('useToggleVote keeps the current callback usable after a stale callback is rejected (#479)', async () => {
+  const deferredA = createDeferred<VoteResult>();
+  let clientAVoteCount = 0;
+  const clientBVotes: string[] = [];
+  const clientA = {
+    castVote: () => {
+      clientAVoteCount += 1;
+      return deferredA.promise;
+    },
+  } as unknown as FeedbackClient;
+  const clientB = {
+    castVote: (id: string, token: string) => {
+      clientBVotes.push(`${id}:${token}`);
+      return Promise.resolve({ voted: true, voteCount: 11 });
+    },
+  } as unknown as FeedbackClient;
+
+  const appliedChanges: Array<VoteChangeMeta | undefined> = [];
+  const applyChange: VoteChangeApplier = (_itemId, _transform, meta) => {
+    appliedChanges.push(meta);
+  };
+  const latest: { current: UseToggleVoteResult | null } = { current: null };
+  const item = makeItem('fr_479_after');
+
+  const renderer = TestRenderer.create(
+    <VoteProbe client={clientA} userToken="tok_a" applyChange={applyChange} latest={latest} />
+  );
+
+  try {
+    const staleToggleVote = latest.current!.toggleVote;
+
+    act(() => {
+      renderer.update(
+        <VoteProbe client={clientB} userToken="tok_b" applyChange={applyChange} latest={latest} />
+      );
+    });
+
+    act(() => {
+      staleToggleVote(item);
+    });
+    await flush();
+    assert.equal(clientAVoteCount, 0);
+
+    await act(async () => {
+      latest.current!.toggleVote(item);
+    });
+    await flush();
+
+    assert.deepEqual(clientBVotes, ['fr_479_after:tok_b']);
+    assert.equal(
+      appliedChanges.length,
+      2,
+      'the current tap applies the optimistic delta and its final settlement'
+    );
+    assert.equal(appliedChanges[0], undefined, 'the optimistic delta carries no settlement meta');
+    assert.deepEqual(appliedChanges[1], { isFinal: true, userToken: 'tok_b' });
+    assert.equal(latest.current!.isVoting('fr_479_after'), false);
+    assert.equal(latest.current!.voteError, null);
+  } finally {
+    renderer.unmount();
+  }
+});
+
+test('useToggleVote rejects a retained callback from a descendant layout effect when only the client changes (#479)', async () => {
+  const clientAVotes: string[] = [];
+  const clientBVotes: string[] = [];
+  const clientA = {
+    castVote: (id: string, token: string) => {
+      clientAVotes.push(`cast:${id}:${token}`);
+      return Promise.resolve({ voted: true, voteCount: 6 });
+    },
+    removeVote: (id: string, token: string) => {
+      clientAVotes.push(`remove:${id}:${token}`);
+      return Promise.resolve({ voted: false, voteCount: 5 });
+    },
+  } as unknown as FeedbackClient;
+  const clientB = {
+    castVote: (id: string, token: string) => {
+      clientBVotes.push(`cast:${id}:${token}`);
+      return Promise.resolve({ voted: true, voteCount: 7 });
+    },
+    removeVote: (id: string, token: string) => {
+      clientBVotes.push(`remove:${id}:${token}`);
+      return Promise.resolve({ voted: false, voteCount: 6 });
+    },
+  } as unknown as FeedbackClient;
+
+  const item = makeItem('fr_479_layout_stale', 'Dark mode', { hasVoted: true, voteCount: 5 });
+  const retained: { current: ((row: FeatureRequestItem) => void) | null } = { current: null };
+  const latest: { current: UseToggleVoteResult | null } = { current: null };
+
+  function Descendant({ shouldVote }: { shouldVote: boolean }) {
+    React.useLayoutEffect(() => {
+      if (shouldVote) retained.current?.(item);
+    }, [shouldVote]);
+    return null;
+  }
+
+  function Owner({ client, shouldVote }: { client: FeedbackClient; shouldVote: boolean }) {
+    const vote = useToggleVote(client, 'tok_same', () => {});
+    if (retained.current === null) {
+      retained.current = vote.toggleVote;
+    }
+    latest.current = vote;
+    return <Descendant shouldVote={shouldVote} />;
+  }
+
+  const renderer = TestRenderer.create(<Owner client={clientA} shouldVote={false} />);
+
+  try {
+    await flush();
+    assert.equal(retained.current, latest.current!.toggleVote);
+
+    // Descendant layout runs after the owner's useInsertionEffect, so the
+    // retained A callback already observes client B as the committed identity.
+    act(() => {
+      renderer.update(<Owner client={clientB} shouldVote={true} />);
+    });
+    await flush();
+
+    assert.deepEqual(clientAVotes, [], 'a retained layout tap must not reach the replaced client');
+    assert.deepEqual(
+      clientBVotes,
+      [],
+      'a retained layout tap must not be forwarded to the new client'
+    );
+    assert.equal(latest.current!.isVoting('fr_479_layout_stale'), false);
+    assert.notEqual(latest.current!.toggleVote, retained.current);
+
+    act(() => {
+      latest.current!.toggleVote(item);
+    });
+    await flush();
+
+    assert.deepEqual(clientAVotes, []);
+    assert.deepEqual(
+      clientBVotes,
+      ['remove:fr_479_layout_stale:tok_same'],
+      'the fresh callback still removes the vote on the new client'
+    );
+    assert.equal(latest.current!.isVoting('fr_479_layout_stale'), false);
+  } finally {
+    renderer.unmount();
+  }
+});
+
+test('useToggleVote rejects a retained callback from a descendant layout cleanup when only the client changes (#479)', async () => {
+  const clientAVotes: string[] = [];
+  const clientBVotes: string[] = [];
+  const clientA = {
+    castVote: (id: string, token: string) => {
+      clientAVotes.push(`${id}:${token}`);
+      return Promise.resolve({ voted: true, voteCount: 6 });
+    },
+  } as unknown as FeedbackClient;
+  const clientB = {
+    castVote: (id: string, token: string) => {
+      clientBVotes.push(`${id}:${token}`);
+      return Promise.resolve({ voted: true, voteCount: 7 });
+    },
+  } as unknown as FeedbackClient;
+
+  const item = makeItem('fr_479_layout_cleanup');
+  let invokeCleanup = true;
+  let cleanupStack = '';
+
+  function Descendant({ toggle }: { toggle: (row: FeatureRequestItem) => void }) {
+    React.useLayoutEffect(() => {
+      const captured = toggle;
+      return () => {
+        if (invokeCleanup) {
+          cleanupStack = new Error().stack ?? '';
+          captured(item);
+        }
+      };
+    }, [toggle]);
+    return null;
+  }
+
+  function Owner({ client }: { client: FeedbackClient }) {
+    const vote = useToggleVote(client, 'tok_same', () => {});
+    return <Descendant toggle={vote.toggleVote} />;
+  }
+
+  const renderer = TestRenderer.create(<Owner client={clientA} />);
+
+  try {
+    await flush();
+    assert.deepEqual(clientAVotes, []);
+
+    act(() => {
+      renderer.update(<Owner client={clientB} />);
+    });
+    await flush();
+
+    assert.match(cleanupStack, /cupthreadCommitPhaseEffectCleanup/);
+    assert.deepEqual(
+      clientAVotes,
+      [],
+      'a layout cleanup must not dispatch the retained callback on the replaced client'
+    );
+    assert.deepEqual(clientBVotes, []);
+  } finally {
+    invokeCleanup = false;
     renderer.unmount();
   }
 });
