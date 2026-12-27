@@ -604,10 +604,9 @@ test('useToggleVote keeps committed session active when a replacement userToken 
       'tok_a remains the committed session while tok_b is suspended'
     );
 
-    // Yield so the discarded tok_b render can drop its speculative identity.
-    // The committed tok_a callback must still vote. fr_1 is already pending,
-    // so this uses a second item.
-    await act(async () => {});
+    // Tap in this same turn, before the suspended render's microtask restores
+    // the speculative identity. fr_1 is already pending, so this uses a second
+    // item. The committed tok_a callback must still vote.
     act(() => {
       latestCommitted.current!.vote.toggleVote(items.get('fr_2')!);
     });
@@ -1172,12 +1171,16 @@ test('useToggleVote rejects a retained callback from a descendant layout cleanup
 
   const item = makeItem('fr_479_layout_cleanup');
   let invokeCleanup = true;
+  let cleanupStack = '';
 
   function Descendant({ toggle }: { toggle: (row: FeatureRequestItem) => void }) {
     React.useLayoutEffect(() => {
       const captured = toggle;
       return () => {
-        if (invokeCleanup) captured(item);
+        if (invokeCleanup) {
+          cleanupStack = new Error().stack ?? '';
+          captured(item);
+        }
       };
     }, [toggle]);
     return null;
@@ -1199,6 +1202,7 @@ test('useToggleVote rejects a retained callback from a descendant layout cleanup
     });
     await flush();
 
+    assert.match(cleanupStack, /cupthreadCommitPhaseEffectCleanup/);
     assert.deepEqual(
       clientAVotes,
       [],
