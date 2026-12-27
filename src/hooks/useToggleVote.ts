@@ -306,13 +306,35 @@ export function useToggleVote(
   // before every useLayoutEffect, so a descendant layout effect already sees
   // the identity that is committing (#479).
   const latestSessionPropsRef = useRef({ client, userToken: normalizedUserToken });
-  // Identity of the latest render, including one that has not committed.
-  // Tap rejection reads it so a retained callback cannot dispatch during a
-  // descendant layout cleanup, which runs before this hook's useInsertionEffect.
-  // It is not the committed session: settlements and session swaps keep reading
-  // `latestSessionPropsRef`, which a suspended render must not move (#459).
+  // Identity of the latest render. Tap rejection reads it so a retained callback
+  // cannot dispatch during a descendant layout cleanup, which runs before this
+  // hook's useInsertionEffect. A suspended render writes the replacement here,
+  // then a microtask restores the committed identity if useInsertionEffect does
+  // not publish, so the still-visible callback keeps dispatching (#459, #479).
   const renderedSessionPropsRef = useRef({ client, userToken: normalizedUserToken });
-  renderedSessionPropsRef.current = { client, userToken: normalizedUserToken };
+  const renderAttemptRef = useRef(0);
+  if (
+    renderedSessionPropsRef.current.client !== client ||
+    renderedSessionPropsRef.current.userToken !== normalizedUserToken
+  ) {
+    renderedSessionPropsRef.current = { client, userToken: normalizedUserToken };
+    const attempt = ++renderAttemptRef.current;
+    const renderedClient = client;
+    const renderedToken = normalizedUserToken;
+    queueMicrotask(() => {
+      // useInsertionEffect bumps the attempt after a real commit. A discarded
+      // suspended render leaves the attempt unchanged and must not keep blocking
+      // the callback that is still on screen.
+      if (renderAttemptRef.current !== attempt) return;
+      const committed = latestSessionPropsRef.current;
+      if (committed.client !== renderedClient || committed.userToken !== renderedToken) {
+        renderedSessionPropsRef.current = {
+          client: committed.client,
+          userToken: committed.userToken,
+        };
+      }
+    });
+  }
 
   const sessionRef = useRef<VoteSession | null>(null);
   if (sessionRef.current === null) {
@@ -356,7 +378,12 @@ export function useToggleVote(
   // layout effect therefore already sees the committing identity and cannot
   // dispatch on the replaced backend (#479).
   useInsertionEffect(() => {
-    latestSessionPropsRef.current = { client, userToken: normalizedUserToken };
+    const next = { client, userToken: normalizedUserToken };
+    latestSessionPropsRef.current = next;
+    renderedSessionPropsRef.current = next;
+    // Invalidate a revert queued for this render so a later microtask cannot
+    // restore the previous identity after the commit has published.
+    renderAttemptRef.current += 1;
   }, [client, normalizedUserToken]);
 
   useLayoutEffect(() => {
@@ -451,7 +478,9 @@ export function useToggleVote(
       // the latest rendered identity (covers a descendant layout cleanup, which
       // runs before useInsertionEffect) or not the committed identity (covers
       // every call after the swap commits). A fresh callback is dropped until
-      // useInsertionEffect publishes it, instead of voting on the replaced client.
+      // useInsertionEffect publishes it. A suspended render restores the
+      // rendered identity to the committed one, so the visible callback still
+      // votes (#459).
       const rendered = renderedSessionPropsRef.current;
       if (rendered.client !== client || rendered.userToken !== normalizedUserToken) return;
       const committed = latestSessionPropsRef.current;

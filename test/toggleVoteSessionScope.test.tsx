@@ -511,7 +511,8 @@ test('useToggleVote drops pre-roundtrip vote after tok_a -> tok_b -> tok_a and p
 });
 
 test('useToggleVote keeps committed session active when a replacement userToken render suspends before commit (#459)', async () => {
-  const deferredVoteA = createDeferred<VoteResult>();
+  const deferredByItem = new Map<string, ReturnType<typeof createDeferred<VoteResult>>>();
+  const castCalls: string[] = [];
   const suspendGate = createDeferred<void>();
   let suspendResolved = false;
   void suspendGate.promise.then(() => {
@@ -519,12 +520,21 @@ test('useToggleVote keeps committed session active when a replacement userToken 
   });
 
   const client = {
-    castVote: () => deferredVoteA.promise,
+    castVote: (id: string, token: string) => {
+      castCalls.push(`${id}:${token}`);
+      const deferred = createDeferred<VoteResult>();
+      deferredByItem.set(id, deferred);
+      return deferred.promise;
+    },
   } as unknown as FeedbackClient;
 
-  let currentItem = makeItem('fr_1', 'Dark mode', { voteCount: 5, hasVoted: false });
-  const applyChange: VoteChangeApplier = (_id, transform) => {
-    currentItem = transform(currentItem);
+  const items = new Map<string, FeatureRequestItem>([
+    ['fr_1', makeItem('fr_1', 'Dark mode', { voteCount: 5, hasVoted: false })],
+    ['fr_2', makeItem('fr_2', 'Offline mode', { voteCount: 3, hasVoted: false })],
+  ]);
+  const applyChange: VoteChangeApplier = (id, transform) => {
+    const current = items.get(id);
+    if (current) items.set(id, transform(current));
   };
 
   const latestCommitted: {
@@ -564,11 +574,11 @@ test('useToggleVote keeps committed session active when a replacement userToken 
 
     // Start an in-flight vote under committed tok_a.
     act(() => {
-      latestCommitted.current!.vote.toggleVote(currentItem);
+      latestCommitted.current!.vote.toggleVote(items.get('fr_1')!);
     });
     assert.equal(latestCommitted.current!.vote.isVoting('fr_1'), true);
-    assert.equal(currentItem.hasVoted, true);
-    assert.equal(currentItem.voteCount, 6);
+    assert.equal(items.get('fr_1')!.hasVoted, true);
+    assert.equal(items.get('fr_1')!.voteCount, 6);
     renderedTokens.length = 0;
 
     // Begin a concurrent transition to tok_b that suspends after CommittedProbe
@@ -594,17 +604,34 @@ test('useToggleVote keeps committed session active when a replacement userToken 
       'tok_a remains the committed session while tok_b is suspended'
     );
 
-    // Settle tok_a's request before tok_b commits: tok_a must reconcile and
+    // Yield so the discarded tok_b render can drop its speculative identity.
+    // The committed tok_a callback must still vote. fr_1 is already pending,
+    // so this uses a second item.
+    await act(async () => {});
+    act(() => {
+      latestCommitted.current!.vote.toggleVote(items.get('fr_2')!);
+    });
+    assert.deepEqual(castCalls, ['fr_1:tok_a', 'fr_2:tok_a']);
+    assert.equal(latestCommitted.current!.vote.isVoting('fr_1'), true);
+    assert.equal(latestCommitted.current!.vote.isVoting('fr_2'), true);
+    assert.equal(items.get('fr_2')!.hasVoted, true);
+    assert.equal(items.get('fr_2')!.voteCount, 4);
+
+    // Settle tok_a's requests before tok_b commits: tok_a must reconcile and
     // clear isVoting rather than stranding pendingIds.
     await act(async () => {
-      deferredVoteA.resolve({ voted: true, voteCount: 12 });
+      deferredByItem.get('fr_1')!.resolve({ voted: true, voteCount: 12 });
+      deferredByItem.get('fr_2')!.resolve({ voted: true, voteCount: 9 });
     });
     await flush();
 
     assert.equal(latestCommitted.current?.token, 'tok_a');
     assert.equal(latestCommitted.current!.vote.isVoting('fr_1'), false);
-    assert.equal(currentItem.hasVoted, true);
-    assert.equal(currentItem.voteCount, 12);
+    assert.equal(latestCommitted.current!.vote.isVoting('fr_2'), false);
+    assert.equal(items.get('fr_1')!.hasVoted, true);
+    assert.equal(items.get('fr_1')!.voteCount, 12);
+    assert.equal(items.get('fr_2')!.hasVoted, true);
+    assert.equal(items.get('fr_2')!.voteCount, 9);
 
     // Unsuspend tok_b and verify it commits with a clean session.
     await act(async () => {
@@ -614,6 +641,7 @@ test('useToggleVote keeps committed session active when a replacement userToken 
 
     assert.equal(latestCommitted.current?.token, 'tok_b');
     assert.equal(latestCommitted.current!.vote.isVoting('fr_1'), false);
+    assert.equal(latestCommitted.current!.vote.isVoting('fr_2'), false);
     assert.equal(latestCommitted.current!.vote.voteError, null);
   } finally {
     act(() => {
